@@ -9,7 +9,7 @@ export default function HowItWorks() {
             <h2>How It Works</h2>
 
             <ol>
-                <li>Create Request</li>
+                <li>Create Request Test</li>
 
                 <li>Nearby Drivers Receive Notification</li>
 
