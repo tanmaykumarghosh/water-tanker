@@ -1,0 +1,173 @@
+name: Water Tanker Production Deployment
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: water-tanker-production
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build and Deploy to Raspberry Pi
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: frontend
+        run: npm ci
+
+      - name: Build React frontend
+        working-directory: frontend
+        env:
+          VITE_API_URL: /api/v1
+        run: npm run build
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate Python source
+        run: python -m compileall -q apps config manage.py
+
+      - name: Block unreviewed database migrations
+        shell: bash
+        env:
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "$EVENT_BEFORE" && "$EVENT_BEFORE" != "0000000000000000000000000000000000000000" ]]; then
+            BASE="$EVENT_BEFORE"
+          else
+            BASE="HEAD^"
+          fi
+
+          if git diff --name-only "$BASE" "$GITHUB_SHA" \
+            | grep -E '(^|/)migrations/[^/]+\.py$' \
+            | grep -v '__init__.py'; then
+            echo "ERROR: Migration files changed."
+            echo "Review and apply database migrations separately before deployment."
+            exit 1
+          fi
+
+          echo "No database migration changes detected."
+
+      - name: Deploy to Raspberry Pi
+        shell: bash
+        env:
+          PI_HOST: ${{ secrets.PI_HOST }}
+          PI_USER: ${{ secrets.PI_USER }}
+          PI_SSH_KEY: ${{ secrets.PI_SSH_KEY }}
+          PI_KNOWN_HOSTS: ${{ secrets.PI_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+
+          KEY_FILE="$RUNNER_TEMP/water-tanker-deploy-key"
+          KNOWN_HOSTS_FILE="$RUNNER_TEMP/water-tanker-known-hosts"
+
+          printf '%s\n' "$PI_SSH_KEY" > "$KEY_FILE"
+          printf '%s\n' "$PI_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
+
+          chmod 600 "$KEY_FILE" "$KNOWN_HOSTS_FILE"
+
+          SSH_COMMAND="ssh -i $KEY_FILE -o IdentitiesOnly=yes -o UserKnownHostsFile=$KNOWN_HOSTS_FILE -o StrictHostKeyChecking=yes"
+
+          echo "Preparing production backup..."
+
+          $SSH_COMMAND "$PI_USER@$PI_HOST" '
+            set -e
+            APP=/var/www/water-tanker
+            BACKUP=/var/backups/water-tanker
+            TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+
+            sudo install -d -o ubuntu -g ubuntu "$BACKUP"
+
+            tar -czf "$BACKUP/pre-deploy-$TIMESTAMP.tar.gz" \
+              -C "$APP" \
+              apps config manage.py requirements.txt \
+              frontend/dist frontend/package.json frontend/package-lock.json
+
+            echo "Production backup created."
+          '
+
+          echo "Transferring Django application source..."
+
+          rsync -az -e "$SSH_COMMAND" \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='.env*' \
+            --exclude='media/' \
+            --exclude='staticfiles/' \
+            apps/ "$PI_USER@$PI_HOST:/var/www/water-tanker/apps/"
+
+          rsync -az -e "$SSH_COMMAND" \
+            --exclude='settings.py' \
+            --exclude='__pycache__/' \
+            --exclude='*.pyc' \
+            --exclude='.env*' \
+            config/ "$PI_USER@$PI_HOST:/var/www/water-tanker/config/"
+
+          rsync -az -e "$SSH_COMMAND" \
+            manage.py requirements.txt \
+            "$PI_USER@$PI_HOST:/var/www/water-tanker/"
+
+          echo "Transferring frontend build..."
+
+          rsync -az -e "$SSH_COMMAND" \
+            frontend/dist/ \
+            "$PI_USER@$PI_HOST:/var/www/water-tanker/frontend/dist/"
+
+          rsync -az -e "$SSH_COMMAND" \
+            frontend/package.json frontend/package-lock.json \
+            "$PI_USER@$PI_HOST:/var/www/water-tanker/frontend/"
+
+          echo "Installing dependencies and restarting services..."
+
+          $SSH_COMMAND "$PI_USER@$PI_HOST" '
+            set -e
+            APP=/var/www/water-tanker
+
+            cd "$APP"
+
+            "$APP/venv/bin/pip" install -r requirements.txt
+
+            echo "Checking production database migrations..."
+            "$APP/venv/bin/python" manage.py migrate --check
+
+            npm ci --prefix "$APP/frontend"
+
+            sudo systemctl restart water-tanker.service
+            sudo systemctl restart water-tanker-frontend.service
+
+            sleep 5
+
+            sudo systemctl is-active --quiet water-tanker.service
+            sudo systemctl is-active --quiet water-tanker-frontend.service
+
+            curl -fsS -o /dev/null http://127.0.0.1:3000/
+
+            echo "Both Water Tanker services are active."
+            echo "Frontend HTTP check passed."
+          '
+
+          echo "Production deployment completed successfully."
