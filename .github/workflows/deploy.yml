@@ -77,7 +77,7 @@ jobs:
         env:
           PI_HOST: ${{ secrets.PI_HOST }}
           PI_USER: ${{ secrets.PI_USER }}
-          PI_SSH_KEY: ${{ secrets.PI_SSH_KEY }}
+          PI_SSH_KEY_B64: ${{ secrets.PI_SSH_KEY_B64 }}
           PI_KNOWN_HOSTS: ${{ secrets.PI_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
@@ -85,10 +85,13 @@ jobs:
           KEY_FILE="$RUNNER_TEMP/water-tanker-deploy-key"
           KNOWN_HOSTS_FILE="$RUNNER_TEMP/water-tanker-known-hosts"
 
-          printf '%s\n' "$PI_SSH_KEY" > "$KEY_FILE"
+          printf '%s' "$PI_SSH_KEY_B64" | base64 --decode > "$KEY_FILE"
           printf '%s\n' "$PI_KNOWN_HOSTS" > "$KNOWN_HOSTS_FILE"
 
           chmod 600 "$KEY_FILE" "$KNOWN_HOSTS_FILE"
+
+          ssh-keygen -y -f "$KEY_FILE" > /dev/null
+          echo "SSH private key format validated."
 
           SSH_COMMAND="ssh -i $KEY_FILE -o IdentitiesOnly=yes -o UserKnownHostsFile=$KNOWN_HOSTS_FILE -o StrictHostKeyChecking=yes"
 
