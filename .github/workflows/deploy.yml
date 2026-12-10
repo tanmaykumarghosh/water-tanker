@@ -93,7 +93,33 @@ jobs:
           ssh-keygen -y -f "$KEY_FILE" > /dev/null
           echo "SSH private key format validated."
 
-          SSH_COMMAND="ssh -i $KEY_FILE -o IdentitiesOnly=yes -o UserKnownHostsFile=$KNOWN_HOSTS_FILE -o StrictHostKeyChecking=yes"
+          SSH_COMMAND="ssh -i $KEY_FILE \
+          -o IdentitiesOnly=yes \
+          -o UserKnownHostsFile=$KNOWN_HOSTS_FILE \
+          -o StrictHostKeyChecking=yes \
+          -o ConnectTimeout=20 \
+          -o ConnectionAttempts=3 \
+          -o ServerAliveInterval=30 \
+          -o ServerAliveCountMax=6 \
+          -o ControlMaster=auto \
+          -o ControlPath=$RUNNER_TEMP/ssh-%C \
+          -o ControlPersist=300"
+
+          retry_rsync() {
+            local attempt=1
+
+            until "$@"; do
+              if [ "$attempt" -ge 3 ]; then
+                echo "ERROR: File transfer failed after 3 attempts."
+                return 1
+              fi
+
+              echo "Transfer failed. Retrying in 5 seconds (attempt $((attempt + 1))/3)..."
+
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+          }
 
           echo "Preparing production backup..."
 
@@ -115,7 +141,7 @@ jobs:
 
           echo "Transferring Django application source..."
 
-          rsync -az -e "$SSH_COMMAND" \
+          retry_rsync rsync -az --partial --info=progress2 -e "$SSH_COMMAND" \
             --exclude='__pycache__/' \
             --exclude='*.pyc' \
             --exclude='.env*' \
@@ -123,24 +149,24 @@ jobs:
             --exclude='staticfiles/' \
             apps/ "$PI_USER@$PI_HOST:/var/www/water-tanker/apps/"
 
-          rsync -az -e "$SSH_COMMAND" \
+          retry_rsync rsync -az --partial --info=progress2 -e "$SSH_COMMAND" \
             --exclude='settings.py' \
             --exclude='__pycache__/' \
             --exclude='*.pyc' \
             --exclude='.env*' \
             config/ "$PI_USER@$PI_HOST:/var/www/water-tanker/config/"
 
-          rsync -az -e "$SSH_COMMAND" \
+          retry_rsync rsync -az --partial --info=progress2 -e "$SSH_COMMAND" \
             manage.py requirements.txt \
             "$PI_USER@$PI_HOST:/var/www/water-tanker/"
 
           echo "Transferring frontend build..."
 
-          rsync -az -e "$SSH_COMMAND" \
+          retry_rsync rsync -az --partial --info=progress2 -e "$SSH_COMMAND" \
             frontend/dist/ \
             "$PI_USER@$PI_HOST:/var/www/water-tanker/frontend/dist/"
 
-          rsync -az -e "$SSH_COMMAND" \
+          retry_rsync rsync -az --partial --info=progress2 -e "$SSH_COMMAND" \
             frontend/package.json frontend/package-lock.json \
             "$PI_USER@$PI_HOST:/var/www/water-tanker/frontend/"
 
